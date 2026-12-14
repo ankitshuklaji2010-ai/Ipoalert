@@ -30,9 +30,9 @@ jobs:
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           # --- Configurable Alert Thresholds (edit these anytime) ---
-          QIB_THRESHOLD: "60"
-          TOTAL_SUB_THRESHOLD: "50"
-          GMP_THRESHOLD: "10"
+          QIB_THRESHOLD: "1"
+          TOTAL_SUB_THRESHOLD: "1"
+          GMP_THRESHOLD: "20"
         run: |
           if [ "${{ github.event.inputs.test_alert }}" = "true" ]; then
             python check_ipo.py --test
