@@ -4,6 +4,7 @@ import sys
 from datetime import datetime, timezone, timedelta
 import requests
 from bs4 import BeautifulSoup
+from playwright.sync_api import sync_playwright
 
 # --- Configuration ---
 CHITTORGARH_URL = "https://www.chittorgarh.com/report/ipo-subscription-status-live-bidding-data-bse-nse/21/"
@@ -41,19 +42,28 @@ def parse_float(val: str) -> float:
         return 0.0
 
 
-def fetch_chittorgarh_mainboard_ipos():
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/124.0.0.0 Safari/537.36"
-        ),
-        "Accept-Language": "en-US,en;q=0.9",
-    }
-    resp = requests.get(CHITTORGARH_URL, headers=headers, timeout=25)
-    resp.raise_for_status()
+def fetch_rendered_html(url: str) -> str:
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/124.0.0.0 Safari/537.36"
+            )
+        )
+        page = context.new_page()
+        page.goto(url, wait_until="domcontentloaded", timeout=45000)
+        # Wait for the JS-rendered table rows to appear
+        page.wait_for_selector("table tbody tr", timeout=30000)
+        html = page.content()
+        browser.close()
+        return html
 
-    soup = BeautifulSoup(resp.text, "html.parser")
+
+def fetch_chittorgarh_mainboard_ipos():
+    html = fetch_rendered_html(CHITTORGARH_URL)
+    soup = BeautifulSoup(html, "html.parser")
     ipos = []
 
     for table in soup.find_all("table"):
@@ -61,13 +71,12 @@ def fetch_chittorgarh_mainboard_ipos():
         if len(rows) < 2:
             continue
 
-        # Identify column indices from header row
         header_cells = [c.get_text(" ", strip=True).lower() for c in rows[0].find_all(["th", "td"])]
         col_map = {}
         for idx, h in enumerate(header_cells):
-            if "company" in h:
+            if "company" in h and "company" not in col_map:
                 col_map["company"] = idx
-            elif "closing date" in h or "close date" in h:
+            elif ("closing date" in h or "close date" in h) and "close_date" not in col_map:
                 col_map["close_date"] = idx
             elif "qib" in h and "qib" not in col_map:
                 col_map["qib"] = idx
@@ -107,7 +116,6 @@ def fetch_chittorgarh_mainboard_ipos():
 
 
 def normalize_date(date_str: str):
-    # Handles formats like "15-Dec-2026", "15 Dec 2026", "Dec 15, 2026"
     cleaned = re.sub(r"\s+", " ", date_str.replace(",", "").strip())
     for fmt in ("%d-%b-%Y", "%d %b %Y", "%b %d %Y", "%d-%m-%Y"):
         try:
@@ -153,7 +161,7 @@ def main():
         return
 
     matches = []
-    for ipo in ipos[:15]:  # Print top 15 recent entries in logs
+    for ipo in ipos[:15]:
         print(f" - {ipo['name']} | Close: {ipo['close_date']} | QIB: {ipo['qib']}x | Total: {ipo['total']}x")
 
     for ipo in ipos:
