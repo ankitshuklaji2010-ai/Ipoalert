@@ -22,13 +22,14 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install requests beautifulsoup4
+        run: |
+          pip install requests beautifulsoup4 playwright
+          playwright install chromium
 
       - name: Run IPO QIB check
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           QIB_THRESHOLD: "100"
-          MAINBOARD_ONLY: "true"
         run: |
           if [ "${{ github.event.inputs.test_alert }}" = "true" ]; then
             python check_ipo.py --test
