@@ -10,6 +10,7 @@ from playwright.sync_api import sync_playwright
 # --- Configuration ---
 CHITTORGARH_URL = "https://www.chittorgarh.com/report/ipo-subscription-status-live-bidding-data-bse-nse/21/"
 INVESTORGAIN_GMP_URL = "https://www.investorgain.com/report/ipo-gmp-live/331/"
+GROWW_IPO_URL = "https://groww.in/ipo"
 
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "")
 QIB_THRESHOLD = float(os.environ.get("QIB_THRESHOLD", "60"))
@@ -24,7 +25,7 @@ USER_AGENT = (
 )
 
 
-def send_alert(title: str, message: str, click_url: str = CHITTORGARH_URL, priority: str = "urgent", tags: str = "rotating_light,moneybag"):
+def send_alert(title: str, message: str, click_url: str = GROWW_IPO_URL, priority: str = "urgent", tags: str = "rotating_light,moneybag"):
     if not NTFY_TOPIC:
         print("NTFY_TOPIC is not set. Printing alert instead:\n", title, "\n", message)
         return
@@ -41,7 +42,7 @@ def send_alert(title: str, message: str, click_url: str = CHITTORGARH_URL, prior
         timeout=15,
     )
     resp.raise_for_status()
-    print(f"Alert sent successfully: {title}")
+    print(f"Alert sent successfully ({priority}): {title}")
 
 
 def parse_float(val) -> float:
@@ -256,6 +257,29 @@ def fetch_all_ipo_data():
     return ipos
 
 
+def meets_thresholds(ipo) -> bool:
+    return (
+        ipo["qib"] > QIB_THRESHOLD
+        and ipo["total"] > TOTAL_SUB_THRESHOLD
+        and ipo["gmp_pct"] is not None
+        and ipo["gmp_pct"] > GMP_THRESHOLD
+    )
+
+
+def format_notification_table(closing_ipos) -> str:
+    """Build a compact, mobile-friendly table of all IPOs closing today."""
+    lines = ["IPO | QIB | Total | GMP", "-----------------------------"]
+    for ipo in closing_ipos:
+        short_name = ipo["name"][:22]
+        flag = "✅ " if meets_thresholds(ipo) else ""
+        gmp_str = f"{ipo['gmp_pct']:.1f}%" if ipo["gmp_pct"] is not None else "N/A"
+        lines.append(f"{flag}{short_name} | {ipo['qib']:.1f}x | {ipo['total']:.1f}x | {gmp_str}")
+    lines.append("")
+    lines.append(f"Rule: QIB>{QIB_THRESHOLD:g}x, Tot>{TOTAL_SUB_THRESHOLD:g}x, GMP>{GMP_THRESHOLD:g}%")
+    lines.append("Tap to open Groww IPO.")
+    return "\n".join(lines)
+
+
 def print_summary_table(ipos, today_iso: str):
     print("Data Source: Chittorgarh (Live BSE+NSE) + InvestorGain (Live GMP)")
     header = f"{'Company':<34} | {'Close Date':<11} | {'QIB':>8} | {'Total':>8} | {'GMP %':>8} | {'Status'}"
@@ -272,14 +296,7 @@ def print_summary_table(ipos, today_iso: str):
 
         close_iso = normalize_date(ipo["close_date"])
         is_today = close_iso == today_iso
-        meets_all = (
-            is_today
-            and ipo["qib"] > QIB_THRESHOLD
-            and ipo["total"] > TOTAL_SUB_THRESHOLD
-            and (ipo["gmp_pct"] is not None and ipo["gmp_pct"] > GMP_THRESHOLD)
-        )
-
-        if meets_all:
+        if is_today and meets_thresholds(ipo):
             status = "ALERT!"
         elif is_today:
             status = "CLOSING TODAY"
@@ -293,12 +310,15 @@ def print_summary_table(ipos, today_iso: str):
 
 def main():
     if "--test" in sys.argv:
+        sample_ipos = [
+            {"name": "Sample Alpha Tech Ltd", "qib": 74.5, "total": 58.2, "gmp_pct": 22.5},
+            {"name": "Sample Beta Infra Ltd", "qib": 18.4, "total": 12.1, "gmp_pct": 6.0},
+        ]
         send_alert(
-            "TEST: IPO LAST DAY Alert Working",
-            (
-                f"Sample Mainboard IPO closes today\n"
-                f"QIB: 74.5x (>{QIB_THRESHOLD:g}x) | Total: 58.2x (>{TOTAL_SUB_THRESHOLD:g}x) | GMP: 22.5% (>{GMP_THRESHOLD:g}%)"
-            ),
+            "TEST: IPO LAST DAY (1 Match / 2 Closing)",
+            format_notification_table(sample_ipos),
+            click_url=GROWW_IPO_URL,
+            priority="urgent",
         )
         return
 
@@ -317,6 +337,7 @@ def main():
         send_alert(
             "IPO Script Warning: Fetch Failed",
             f"Could not fetch live IPO data: {e}",
+            click_url=CHITTORGARH_URL,
             priority="default",
             tags="warning",
         )
@@ -328,6 +349,7 @@ def main():
         send_alert(
             "IPO Script Warning: 0 Entries Found",
             "Live IPO table returned 0 entries. Check GitHub Actions logs.",
+            click_url=CHITTORGARH_URL,
             priority="default",
             tags="warning",
         )
@@ -335,32 +357,30 @@ def main():
 
     print_summary_table(ipos, today_iso)
 
-    matches = []
-    for ipo in ipos:
-        close_iso = normalize_date(ipo["close_date"])
-        if (
-            close_iso == today_iso
-            and ipo["qib"] > QIB_THRESHOLD
-            and ipo["total"] > TOTAL_SUB_THRESHOLD
-            and ipo["gmp_pct"] is not None
-            and ipo["gmp_pct"] > GMP_THRESHOLD
-        ):
-            matches.append(ipo)
+    closing_today = [ipo for ipo in ipos if normalize_date(ipo["close_date"]) == today_iso]
+    matches = [ipo for ipo in closing_today if meets_thresholds(ipo)]
+
+    if not closing_today:
+        print(f"No Mainboard IPOs closing today ({today_iso}). No notification sent.")
+        return
+
+    table_msg = format_notification_table(closing_today)
 
     if matches:
-        lines = [
-            f"{m['name']}: QIB {m['qib']:.2f}x | Total {m['total']:.2f}x | GMP {m['gmp_pct']:.2f}%"
-            for m in matches
-        ]
         send_alert(
-            f"IPO LAST DAY: {len(matches)} Match All 3 Conditions!",
-            "\n".join(lines) + "\n\nTap to verify live status & apply before UPI cutoff.",
-            click_url=CHITTORGARH_URL,
+            f"IPO LAST DAY: {len(matches)} Match! ({len(closing_today)} Closing)",
+            table_msg,
+            click_url=GROWW_IPO_URL,
+            priority="urgent",
+            tags="rotating_light,moneybag",
         )
     else:
-        print(
-            f"No Mainboard IPO closing today ({today_iso}) matches all 3 conditions "
-            f"(QIB > {QIB_THRESHOLD:g}x, Total > {TOTAL_SUB_THRESHOLD:g}x, GMP > {GMP_THRESHOLD:g}%)."
+        send_alert(
+            f"IPO Closing Today ({len(closing_today)}) - No Threshold Match",
+            table_msg,
+            click_url=GROWW_IPO_URL,
+            priority="default",
+            tags="bar_chart",
         )
 
 
