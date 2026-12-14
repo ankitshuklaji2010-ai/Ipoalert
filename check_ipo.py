@@ -6,15 +6,14 @@ import requests
 from bs4 import BeautifulSoup
 
 # --- Configuration ---
-GROWW_URL = "https://groww.in/ipo/subscription"
+CHITTORGARH_URL = "https://www.chittorgarh.com/report/ipo-subscription-status-live-bidding-data-bse-nse/21/"
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "")
 QIB_THRESHOLD = float(os.environ.get("QIB_THRESHOLD", "100"))
-MAINBOARD_ONLY = os.environ.get("MAINBOARD_ONLY", "true").lower() == "true"
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
 
-def send_alert(title: str, message: str):
+def send_alert(title: str, message: str, priority: str = "urgent", tags: str = "rotating_light,moneybag"):
     if not NTFY_TOPIC:
         print("NTFY_TOPIC is not set. Printing alert instead:\n", title, "\n", message)
         return
@@ -24,9 +23,9 @@ def send_alert(title: str, message: str):
         data=message.encode("utf-8"),
         headers={
             "Title": title,
-            "Priority": "urgent",  # Level 5: max priority / urgent pop-over
-            "Tags": "rotating_light,moneybag",
-            "Click": GROWW_URL,    # Tapping the alert opens Groww's live page
+            "Priority": priority,
+            "Tags": tags,
+            "Click": CHITTORGARH_URL,
         },
         timeout=15,
     )
@@ -34,95 +33,145 @@ def send_alert(title: str, message: str):
     print(f"Alert sent successfully: {title}")
 
 
-def fetch_groww_ipos():
+def parse_float(val: str) -> float:
+    cleaned = re.sub(r"[^0-9.]", "", val or "")
+    try:
+        return float(cleaned) if cleaned else 0.0
+    except ValueError:
+        return 0.0
+
+
+def fetch_chittorgarh_mainboard_ipos():
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/124.0.0.0 Safari/537.36"
-        )
+        ),
+        "Accept-Language": "en-US,en;q=0.9",
     }
-    resp = requests.get(GROWW_URL, headers=headers, timeout=20)
+    resp = requests.get(CHITTORGARH_URL, headers=headers, timeout=25)
     resp.raise_for_status()
 
     soup = BeautifulSoup(resp.text, "html.parser")
-    text = soup.get_text(" ", strip=True)
-
-    # Matches Groww's rendered IPO card structure:
-    # "<Name> Type Mainboard Close Date 14 Dec 2026 ... QIB 13.05x ... Total 4.35x"
-    pattern = re.compile(
-        r"([A-Za-z0-9&\.\-\(\)\s]{3,80}?)\s+"
-        r"Type\s*(Mainboard|SME)\s+"
-        r"Close Date\s*(\d{1,2}\s+[A-Za-z]{3}\s+\d{4}).*?"
-        r"QIB\s*([\d,\.]+)x.*?"
-        r"Total\s*([\d,\.]+)x",
-        re.IGNORECASE,
-    )
-
     ipos = []
-    for match in pattern.finditer(text):
-        name = match.group(1).strip()
-        # Clean stray prefix words like "Done" or "Allotment" from adjacent UI elements
-        name = re.sub(r"^(?:Done|Open|Closed|Allotment|Subscription)\s+", "", name).strip()
-        ipo_type = match.group(2).strip()
-        close_date_str = match.group(3).strip()
-        qib = float(match.group(4).replace(",", ""))
-        total = float(match.group(5).replace(",", ""))
 
-        ipos.append(
-            {
-                "name": name,
-                "type": ipo_type,
-                "close_date": close_date_str,
-                "qib": qib,
-                "total": total,
-            }
-        )
+    for table in soup.find_all("table"):
+        rows = table.find_all("tr")
+        if len(rows) < 2:
+            continue
+
+        # Identify column indices from header row
+        header_cells = [c.get_text(" ", strip=True).lower() for c in rows[0].find_all(["th", "td"])]
+        col_map = {}
+        for idx, h in enumerate(header_cells):
+            if "company" in h:
+                col_map["company"] = idx
+            elif "closing date" in h or "close date" in h:
+                col_map["close_date"] = idx
+            elif "qib" in h and "qib" not in col_map:
+                col_map["qib"] = idx
+            elif "total" in h and "amount" not in h and "total" not in col_map:
+                col_map["total"] = idx
+
+        if not {"company", "close_date", "qib"}.issubset(col_map.keys()):
+            continue
+
+        for row in rows[1:]:
+            cells = [c.get_text(" ", strip=True) for c in row.find_all("td")]
+            if len(cells) <= max(col_map.values()):
+                continue
+
+            name = cells[col_map["company"]].strip()
+            close_date_str = cells[col_map["close_date"]].strip()
+            qib = parse_float(cells[col_map["qib"]])
+            total = parse_float(cells[col_map["total"]]) if "total" in col_map else 0.0
+
+            if not name or not close_date_str:
+                continue
+
+            ipos.append(
+                {
+                    "name": name,
+                    "type": "Mainboard",
+                    "close_date": close_date_str,
+                    "qib": qib,
+                    "total": total,
+                }
+            )
+
+        if ipos:
+            break
+
     return ipos
+
+
+def normalize_date(date_str: str):
+    # Handles formats like "15-Dec-2026", "15 Dec 2026", "Dec 15, 2026"
+    cleaned = re.sub(r"\s+", " ", date_str.replace(",", "").strip())
+    for fmt in ("%d-%b-%Y", "%d %b %Y", "%b %d %Y", "%d-%m-%Y"):
+        try:
+            dt = datetime.strptime(cleaned, fmt)
+            return dt.strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return None
 
 
 def main():
     if "--test" in sys.argv:
         send_alert(
             "TEST: IPO LAST DAY QIB Alarm Working",
-            "Sample IPO closes today | QIB: 124.5x | Total: 48.2x. Tap to open Groww.",
+            "Sample Mainboard IPO closes today | QIB: 124.5x | Total: 48.2x. Tap to open live data.",
         )
         return
 
     today_ist = datetime.now(IST)
-    # Normalize day without leading zero (e.g., "5 Dec 2026" and "05 Dec 2026" both match)
-    today_normalized = f"{today_ist.day} {today_ist.strftime('%b %Y')}"
+    today_iso = today_ist.strftime("%Y-%m-%d")
 
-    ipos = fetch_groww_ipos()
-    print(f"[{today_ist.strftime('%Y-%m-%d %H:%M IST')}] Found {len(ipos)} IPO entries.")
+    try:
+        ipos = fetch_chittorgarh_mainboard_ipos()
+    except Exception as e:
+        print(f"Error fetching IPO data: {e}")
+        send_alert(
+            "IPO Script Warning: Fetch Failed",
+            f"Could not fetch live IPO data: {e}",
+            priority="default",
+            tags="warning",
+        )
+        sys.exit(1)
+
+    print(f"[{today_ist.strftime('%Y-%m-%d %H:%M IST')}] Found {len(ipos)} Mainboard IPO entries.")
+
+    if not ipos:
+        send_alert(
+            "IPO Script Warning: 0 Entries Found",
+            "Live IPO table returned 0 entries. Check GitHub Actions logs.",
+            priority="default",
+            tags="warning",
+        )
+        return
 
     matches = []
+    for ipo in ipos[:15]:  # Print top 15 recent entries in logs
+        print(f" - {ipo['name']} | Close: {ipo['close_date']} | QIB: {ipo['qib']}x | Total: {ipo['total']}x")
+
     for ipo in ipos:
-        print(f" - {ipo['name']} ({ipo['type']}) | Close: {ipo['close_date']} | QIB: {ipo['qib']}x")
-
-        if MAINBOARD_ONLY and ipo["type"].lower() != "mainboard":
-            continue
-
-        try:
-            parsed_date = datetime.strptime(ipo["close_date"], "%d %b %Y")
-            close_normalized = f"{parsed_date.day} {parsed_date.strftime('%b %Y')}"
-        except ValueError:
-            continue
-
-        if close_normalized == today_normalized and ipo["qib"] >= QIB_THRESHOLD:
+        close_iso = normalize_date(ipo["close_date"])
+        if close_iso == today_iso and ipo["qib"] >= QIB_THRESHOLD:
             matches.append(ipo)
 
     if matches:
         lines = [
-            f"{m['name']} ({m['type']}): QIB {m['qib']}x | Total {m['total']}x"
+            f"{m['name']}: QIB {m['qib']}x | Total {m['total']}x"
             for m in matches
         ]
         send_alert(
             f"IPO LAST DAY: {len(matches)} QIB >= {int(QIB_THRESHOLD)}x!",
-            "\n".join(lines) + "\n\nTap to verify GMP & apply before UPI cutoff.",
+            "\n".join(lines) + "\n\nTap to verify live status & apply before UPI cutoff.",
         )
     else:
-        print("No IPO closing today meets the QIB threshold.")
+        print(f"No Mainboard IPO closing today ({today_iso}) meets QIB >= {QIB_THRESHOLD}x.")
 
 
 if __name__ == "__main__":
