@@ -3,13 +3,15 @@ import re
 import sys
 from difflib import SequenceMatcher
 from datetime import datetime, timezone, timedelta
-from urllib.parse import urljoin
 import requests
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright
 
 # --- Configuration ---
-GROWW_MAINBOARD_URL = "https://groww.in/ipo/mainboard"
+NSE_IPO_PAGE_URL = "https://www.nseindia.com/market-data/all-upcoming-issues-ipo"
+NSE_CURRENT_IPO_API = "https://www.nseindia.com/api/ipo-current-issue"
+NSE_CATEGORY_API = "https://www.nseindia.com/api/ipo-active-category?symbol={symbol}"
+CHITTORGARH_URL = "https://www.chittorgarh.com/report/ipo-subscription-status-live-bidding-data-bse-nse/21/"
 INVESTORGAIN_GMP_URL = "https://www.investorgain.com/report/ipo-gmp-live/331/"
 
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "")
@@ -25,7 +27,7 @@ USER_AGENT = (
 )
 
 
-def send_alert(title: str, message: str, priority: str = "urgent", tags: str = "rotating_light,moneybag"):
+def send_alert(title: str, message: str, click_url: str = CHITTORGARH_URL, priority: str = "urgent", tags: str = "rotating_light,moneybag"):
     if not NTFY_TOPIC:
         print("NTFY_TOPIC is not set. Printing alert instead:\n", title, "\n", message)
         return
@@ -37,7 +39,7 @@ def send_alert(title: str, message: str, priority: str = "urgent", tags: str = "
             "Title": title,
             "Priority": priority,
             "Tags": tags,
-            "Click": GROWW_MAINBOARD_URL,
+            "Click": click_url,
         },
         timeout=15,
     )
@@ -45,8 +47,10 @@ def send_alert(title: str, message: str, priority: str = "urgent", tags: str = "
     print(f"Alert sent successfully: {title}")
 
 
-def parse_float(val: str) -> float:
-    cleaned = re.sub(r"[^0-9.-]", "", val or "")
+def parse_float(val) -> float:
+    if isinstance(val, (int, float)):
+        return float(val)
+    cleaned = re.sub(r"[^0-9.-]", "", str(val or ""))
     try:
         return float(cleaned) if cleaned and cleaned not in ("-", ".") else 0.0
     except ValueError:
@@ -67,7 +71,7 @@ def parse_gmp_percent(val: str):
 
 
 def clean_company_name(name: str) -> str:
-    """Normalize company names so Groww and InvestorGain names match reliably."""
+    """Normalize company names so NSE/Chittorgarh and InvestorGain names match reliably."""
     s = name.lower()
     s = re.sub(r"ipol@.*$", "", s)
     s = re.sub(r"\bipo(?:ct|o|c|u|l)?\b", "", s)
@@ -111,9 +115,8 @@ def match_gmp_percent(company_name: str, gmp_map: dict):
 
 
 def normalize_date(date_str: str):
-    """Handles formats like '15 Dec 2026', '15-Dec-2026', 'Dec 15, 2026'."""
     cleaned = re.sub(r"\s+", " ", (date_str or "").replace(",", "").strip())
-    for fmt in ("%d %b %Y", "%d-%b-%Y", "%b %d %Y", "%d-%m-%Y"):
+    for fmt in ("%d-%b-%Y", "%d %b %Y", "%b %d %Y", "%d-%m-%Y", "%Y-%m-%d"):
         try:
             dt = datetime.strptime(cleaned, fmt)
             return dt.strftime("%Y-%m-%d")
@@ -122,97 +125,126 @@ def normalize_date(date_str: str):
     return None
 
 
-def parse_groww_mainboard_open_ipos(html: str):
-    """Extract Open Mainboard IPOs (name, close date, overall sub, detail URL) from groww.in/ipo/mainboard."""
-    soup = BeautifulSoup(html, "html.parser")
+def fetch_nse_mainboard_ipos(page):
+    """Primary: Fetch live active Mainboard IPOs and QIB/Total directly from NSE India."""
     ipos = []
-    seen_urls = set()
+    try:
+        page.goto(NSE_IPO_PAGE_URL, wait_until="domcontentloaded", timeout=30000)
+        page.wait_for_timeout(2500)
 
-    # Groww renders each open IPO card/row with a link to /ipo/<slug>
-    for a in soup.find_all("a", href=True):
-        href = a["href"]
-        if not re.match(r"^/ipo/[a-z0-9-]+$", href):
-            continue
-        if href in ("/ipo/mainboard", "/ipo/sme", "/ipo/upcoming", "/ipo/subscription", "/ipo/allotment"):
-            continue
-
-        full_url = urljoin("https://groww.in", href)
-        if full_url in seen_urls:
-            continue
-
-        # Walk up to find the card/row container holding Close Date & Overall Subscription
-        container = a
-        text = ""
-        for _ in range(5):
-            if container is None:
-                break
-            t = container.get_text(" ", strip=True)
-            if "Close Date" in t and "Open Date" in t:
-                text = t
-                break
-            container = container.parent
-
-        if not text:
-            continue
-
-        # Skip Closed IPOs (they contain "Listing Date" or "Allotment Date")
-        if "Listing Date" in text or "Allotment Date" in text:
-            continue
-
-        # Extract company name (text before "Type" or "Mainboard" or "Open Date")
-        name_match = re.split(r"\b(?:Type|Mainboard|Open Date)\b", text, maxsplit=1)
-        name = name_match[0].strip() if name_match else a.get_text(" ", strip=True)
-
-        close_match = re.search(r"Close Date\s*(\d{1,2}\s+[A-Za-z]{3}\s+\d{4})", text)
-        close_date = close_match.group(1).strip() if close_match else ""
-
-        sub_match = re.search(r"Overall Subscription\s*([0-9.]+)\s*x", text, re.IGNORECASE)
-        total_sub = float(sub_match.group(1)) if sub_match else 0.0
-
-        if not name or not close_date:
-            continue
-
-        seen_urls.add(full_url)
-        ipos.append(
-            {
-                "name": name,
-                "close_date": close_date,
-                "qib": 0.0,
-                "total": total_sub,
-                "gmp_pct": None,
-                "url": full_url,
-            }
+        resp = page.request.get(
+            NSE_CURRENT_IPO_API,
+            headers={"Accept": "application/json", "Referer": NSE_IPO_PAGE_URL},
+            timeout=20000,
         )
+        if not resp.ok:
+            print(f"NSE API returned HTTP {resp.status} — will fall back to Chittorgarh.")
+            return []
+
+        data = resp.json()
+        if not isinstance(data, list):
+            return []
+
+        for item in data:
+            series = str(item.get("series", "")).upper()
+            # Filter Mainboard Equity IPOs only (skip SME / DEBT / NCD)
+            if series != "EQ":
+                continue
+
+            symbol = item.get("symbol", "").strip()
+            name = item.get("companyName", symbol).strip()
+            close_date = str(item.get("issueEndDate", "")).strip()
+            total_sub = parse_float(item.get("noOfTime", 0))
+            qib_sub = 0.0
+
+            if symbol:
+                try:
+                    cat_resp = page.request.get(
+                        NSE_CATEGORY_API.format(symbol=symbol),
+                        headers={"Accept": "application/json", "Referer": NSE_IPO_PAGE_URL},
+                        timeout=15000,
+                    )
+                    if cat_resp.ok:
+                        cat_json = cat_resp.json()
+                        rows = cat_json.get("dataList", cat_json if isinstance(cat_json, list) else [])
+                        for r in rows:
+                            cat_name = str(r.get("category", "")).lower()
+                            if "qualified institutional" in cat_name or cat_name.startswith("qib"):
+                                qib_sub = parse_float(r.get("noOfTime", r.get("subscription", 0)))
+                            elif "total" in cat_name:
+                                t_val = parse_float(r.get("noOfTime", r.get("subscription", 0)))
+                                if t_val > 0:
+                                    total_sub = t_val
+                except Exception as e:
+                    print(f"Warning: Could not fetch NSE category breakdown for {symbol}: {e}")
+
+            ipos.append(
+                {
+                    "name": name,
+                    "close_date": close_date,
+                    "qib": qib_sub,
+                    "total": total_sub,
+                    "gmp_pct": None,
+                }
+            )
+    except Exception as e:
+        print(f"NSE fetch failed ({e}) — falling back to Chittorgarh.")
+        return []
 
     return ipos
 
 
-def parse_groww_ipo_detail_subscription(html: str):
-    """Extract QIB and Total subscription from an individual Groww IPO page."""
+def parse_chittorgarh_html(html: str):
     soup = BeautifulSoup(html, "html.parser")
-    text = soup.get_text(" ", strip=True)
+    ipos = []
 
-    qib = None
-    total = None
+    for table in soup.find_all("table"):
+        rows = table.find_all("tr")
+        if len(rows) < 2:
+            continue
 
-    # Groww displays: "Qualified Institutional Buyers 22.02x" or "QIB 22.02x"
-    qib_match = re.search(
-        r"(?:Qualified Institutional Buyers|QIB)\s*[:\-]?\s*([0-9.,]+)\s*x",
-        text,
-        re.IGNORECASE,
-    )
-    if qib_match:
-        qib = parse_float(qib_match.group(1))
+        header_cells = [c.get_text(" ", strip=True).lower() for c in rows[0].find_all(["th", "td"])]
+        col_map = {}
+        for idx, h in enumerate(header_cells):
+            if "company" in h and "company" not in col_map:
+                col_map["company"] = idx
+            elif ("closing date" in h or "close date" in h) and "close_date" not in col_map:
+                col_map["close_date"] = idx
+            elif "qib" in h and "qib" not in col_map:
+                col_map["qib"] = idx
+            elif "total" in h and "amount" not in h and "total" not in col_map:
+                col_map["total"] = idx
 
-    total_match = re.search(
-        r"\bTotal\s*[:\-]?\s*([0-9.,]+)\s*x",
-        text,
-        re.IGNORECASE,
-    )
-    if total_match:
-        total = parse_float(total_match.group(1))
+        if not {"company", "close_date", "qib"}.issubset(col_map.keys()):
+            continue
 
-    return qib, total
+        for row in rows[1:]:
+            cells = [c.get_text(" ", strip=True) for c in row.find_all("td")]
+            if len(cells) <= max(col_map.values()):
+                continue
+
+            name = cells[col_map["company"]].strip()
+            close_date_str = cells[col_map["close_date"]].strip()
+            qib = parse_float(cells[col_map["qib"]])
+            total = parse_float(cells[col_map["total"]]) if "total" in col_map else 0.0
+
+            if not name or not close_date_str:
+                continue
+
+            ipos.append(
+                {
+                    "name": name,
+                    "close_date": close_date_str,
+                    "qib": qib,
+                    "total": total,
+                    "gmp_pct": None,
+                }
+            )
+
+        if ipos:
+            break
+
+    return ipos
 
 
 def parse_investorgain_gmp_html(html: str) -> dict:
@@ -259,38 +291,32 @@ def parse_investorgain_gmp_html(html: str) -> dict:
 
 
 def fetch_all_ipo_data():
-    """Fetch Open Mainboard IPOs & QIB/Total from Groww, and GMP % from InvestorGain."""
+    """Try NSE India first; automatically fall back to Chittorgarh (live BSE+NSE) if NSE blocks or returns 0."""
+    source_used = "NSE India (Official)"
+    click_url = NSE_IPO_PAGE_URL
+
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         context = browser.new_context(user_agent=USER_AGENT)
         page = context.new_page()
 
-        # 1. Fetch Groww Mainboard Open IPOs
-        page.goto(GROWW_MAINBOARD_URL, wait_until="domcontentloaded", timeout=45000)
-        page.wait_for_timeout(4000)
-        mainboard_html = page.content()
-        ipos = parse_groww_mainboard_open_ipos(mainboard_html)
+        # 1. Try NSE India Official API
+        ipos = fetch_nse_mainboard_ipos(page)
 
-        # 2. Visit each Open IPO's Groww detail page to get live QIB & Total
-        for ipo in ipos:
-            try:
-                page.goto(ipo["url"], wait_until="domcontentloaded", timeout=30000)
-                page.wait_for_timeout(2500)
-                qib, total = parse_groww_ipo_detail_subscription(page.content())
-                if qib is not None:
-                    ipo["qib"] = qib
-                if total is not None and total > 0:
-                    ipo["total"] = total
-            except Exception as e:
-                print(f"Warning: Could not fetch Groww detail for {ipo['name']}: {e}")
+        # 2. Automatic Fallback to Chittorgarh (Live BSE + NSE)
+        if not ipos:
+            source_used = "Chittorgarh (Live BSE+NSE)"
+            click_url = CHITTORGARH_URL
+            page.goto(CHITTORGARH_URL, wait_until="domcontentloaded", timeout=45000)
+            page.wait_for_selector("table tbody tr", timeout=30000)
+            ipos = parse_chittorgarh_html(page.content())
 
         # 3. Fetch InvestorGain Live GMP %
         gmp_map = {}
         try:
             page.goto(INVESTORGAIN_GMP_URL, wait_until="domcontentloaded", timeout=45000)
             page.wait_for_selector("table tbody tr", timeout=30000)
-            gmp_html = page.content()
-            gmp_map = parse_investorgain_gmp_html(gmp_html)
+            gmp_map = parse_investorgain_gmp_html(page.content())
             print(f"Fetched GMP data for {len(gmp_map)} Mainboard IPOs from InvestorGain.")
         except Exception as e:
             print(f"Warning: Could not fetch GMP data from InvestorGain: {e}")
@@ -300,17 +326,18 @@ def fetch_all_ipo_data():
     for ipo in ipos:
         ipo["gmp_pct"] = match_gmp_percent(ipo["name"], gmp_map)
 
-    return ipos
+    return ipos, source_used, click_url
 
 
-def print_summary_table(ipos, today_iso: str):
-    header = f"{'Company (Groww)':<34} | {'Close Date':<11} | {'QIB':>8} | {'Total':>8} | {'GMP %':>8} | {'Status'}"
+def print_summary_table(ipos, today_iso: str, source_used: str):
+    print(f"Data Source Used: {source_used}")
+    header = f"{'Company':<34} | {'Close Date':<11} | {'QIB':>8} | {'Total':>8} | {'GMP %':>8} | {'Status'}"
     sep = "-" * len(header)
     print("\n" + sep)
     print(header)
     print(sep)
 
-    for ipo in ipos:
+    for ipo in ipos[:20]:
         name = ipo["name"][:33]
         qib_str = f"{ipo['qib']:.2f}x"
         total_str = f"{ipo['total']:.2f}x"
@@ -340,7 +367,7 @@ def print_summary_table(ipos, today_iso: str):
 def main():
     if "--test" in sys.argv:
         send_alert(
-            "TEST: Groww IPO LAST DAY Alert Working",
+            "TEST: IPO LAST DAY Alert Working",
             (
                 f"Sample Mainboard IPO closes today\n"
                 f"QIB: 74.5x (>{QIB_THRESHOLD:g}x) | Total: 58.2x (>{TOTAL_SUB_THRESHOLD:g}x) | GMP: 22.5% (>{GMP_THRESHOLD:g}%)"
@@ -357,24 +384,29 @@ def main():
     )
 
     try:
-        ipos = fetch_all_ipo_data()
+        ipos, source_used, click_url = fetch_all_ipo_data()
     except Exception as e:
-        print(f"Error fetching Groww IPO data: {e}")
+        print(f"Error fetching IPO data: {e}")
         send_alert(
-            "IPO Script Warning: Groww Fetch Failed",
-            f"Could not fetch live IPO data from Groww: {e}",
+            "IPO Script Warning: Fetch Failed",
+            f"Could not fetch live IPO data: {e}",
             priority="default",
             tags="warning",
         )
         sys.exit(1)
 
-    print(f"Found {len(ipos)} Open Mainboard IPO entries on Groww.")
+    print(f"Found {len(ipos)} Mainboard IPO entries.")
 
     if not ipos:
-        print("No Open Mainboard IPOs found on Groww right now.")
+        send_alert(
+            "IPO Script Warning: 0 Entries Found",
+            "Both NSE and Chittorgarh returned 0 entries. Check GitHub Actions logs.",
+            priority="default",
+            tags="warning",
+        )
         return
 
-    print_summary_table(ipos, today_iso)
+    print_summary_table(ipos, today_iso, source_used)
 
     matches = []
     for ipo in ipos:
@@ -394,8 +426,9 @@ def main():
             for m in matches
         ]
         send_alert(
-            f"IPO LAST DAY (Groww): {len(matches)} Match All 3 Conditions!",
-            "\n".join(lines) + "\n\nTap to verify live status & apply before UPI cutoff.",
+            f"IPO LAST DAY: {len(matches)} Match All 3 Conditions!",
+            "\n".join(lines) + f"\n\nSource: {source_used}. Tap to verify & apply before UPI cutoff.",
+            click_url=click_url,
         )
     else:
         print(
