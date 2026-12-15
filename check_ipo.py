@@ -37,7 +37,7 @@ def send_alert(title: str, message: str, click_url: str = GROWW_IPO_URL, priorit
             "Title": title,
             "Priority": priority,
             "Tags": tags,
-            "Click": click_url,
+            "Actions": f"view, Open Groww IPO, {click_url}",
         },
         timeout=15,
     )
